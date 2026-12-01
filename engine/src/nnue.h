@@ -311,6 +311,9 @@ extern int   nnue_sparse_agree_min;
 //   nnue_sparse_z          variant 1z: apply only weights whose |m̂|/√v̂ beats
 //                          zero-mean noise at K sigma for their update count
 extern float nnue_sparse_z;
+//   nnue_sparse_shrink     soft variant: scale each step by max(0, 1-(Z0/z)^2),
+//                          z = the session score in noise sigmas for its count
+extern float nnue_sparse_shrink;
 bool nnue_sparse_active();
 // Variant 2: per-game scratch buffer (nullptr when variant 2 is off).  Accumulate
 // one game into it, then nnue_sparse_game_end() counts each weight's gradient

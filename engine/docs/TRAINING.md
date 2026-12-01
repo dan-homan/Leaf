@@ -461,6 +461,7 @@ apply path is the unchanged `nnue_apply_gradients` (verified bit-identical).
 | `--sparse-agree TAU` | 2 — agreement across games | apply only weights whose per-game gradient signs agree: \|#pos − #neg\| ≥ TAU × denominator |
 | `--sparse-agree-min N` | variant 2 denominator | 0 (default) = games in the batch (a strict AND-mask, Parascandolo et al. 2020); N > 0 = max(games touching the weight, N) |
 | `--sparse-z K` | 1z — reliability, tested against noise | apply only weights whose \|m̂\|/√v̂ beats zero-mean iid noise at K σ (two-sided tail erfc(K/√2)) **for that weight's update count** |
+| `--sparse-shrink Z0` | soft 1z — shrink instead of cut | scale every step (and its weight decay) by max(0, 1 − (Z0/z)²), z the session score in noise σ for the weight's update count (z = 3 × score / the count's 3σ threshold); Z0 = 1 is the positive-part James–Stein factor |
 
 All set = all tests must pass.
 
@@ -475,6 +476,19 @@ biases, the FT biases — the score distribution *is* the noise distribution
 (median 0.15, p90 0.38, p99 0.59 against 0.154 / 0.377 / 0.590), so a percentile
 cut there selects noise; **PSQT** carries real excess, ~10× the noise rate above
 0.5 in rows with tens to hundreds of updates and 2–3× in common rows.
+
+**Hard mask vs soft shrinkage on a YOUNG net (2026-11-30).**  From the material
+init (`m261130.nnue`, byte-identical to `m260929.nnue`), 100k online-only games at
+depth 6, rated at depth 8 / 4000 games: plain −210.5 vs `classic_eval`,
+`--sparse-shrink 1` −302.9, `--sparse-z 2` −320.1; head-to-head shrink vs plain
+−70.0 ± 4.7, z2 vs plain −113.5 ± 5.0, shrink vs z2 +41.3 ± 4.5.  On a young
+net, where most gradient components carry real signal, learning tracks how much
+of the step is applied (plain 100% > shrink ~20% effective > z2 ~7%); on the
+mature `m260929` net the 3σ mask turned a −10 online phase into +17.8.
+Matched-step controls (plain at the same effective `--lr-scale`) decide whether
+the selection itself matters beyond the smaller step.  With shrink on, the
+learner also prints `shrink effective %`: the summed step scale over the touched
+weights, per section.
 
 **Telemetry** (learner stderr, after the first step and every 20): the kept
 share per section, then per section this step's median / p90 score and the

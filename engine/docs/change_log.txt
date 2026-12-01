@@ -1,5 +1,18 @@
 Changes since 2017_12_24
 
+2026_11_30 -- (branch sparse-online-updates) learner: --sparse-shrink Z0, soft
+               shrinkage instead of a hard sparse cutoff.
+
+               Every step passing the other masks is scaled (with its weight
+               decay) by max(0, 1 - (Z0/z)^2), z the weight's session score in
+               noise sigmas for its update count; < 10 session updates -> 0.
+               Separate code path, so off / --sparse-snr / --sparse-z keep their
+               exact arithmetic (verified: all four regression outputs
+               unchanged).  Telemetry adds the effective share of the step
+               applied per section.  Passed through selfplay_run.py / train.py
+               and recorded in the sidecar.  Young-bed probe (material init,
+               100k games, d6): shrink -70.0 vs plain, +41.3 vs --sparse-z 2.
+
 2026_11_16b -- (branch sparse-online-updates) train.py --no-offline: promote
                the post-online net as the final, skipping corpus assembly and
                offline training, with the normal gauntlets and sidecar

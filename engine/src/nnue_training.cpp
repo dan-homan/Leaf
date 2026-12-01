@@ -1742,6 +1742,17 @@ static void nnue_apply_ft_bias(const NNUEApplyParams &p, float &smax, uint64_t &
 // distribution, so a percentile cut there selects noise; PSQT carries real
 // excess, in rows with tens to hundreds of updates.
 //
+// Soft shrinkage (nnue_sparse_shrink = Z0): instead of a hard cutoff, every
+// step that passes the other masks is SCALED by w = max(0, 1 - (Z0/z)^2), z the
+// weight's session score in noise-sigma units for its update count (z = 3 x
+// score / the count's 3-sigma noise threshold; score/0.229 in steady state).
+// Z0 = 1 is the positive-part James-Stein factor: z = 2 -> 0.75, 3 -> 0.89,
+// z <= Z0 -> 0.  Motivation (2026-11-30): a hard 2-sigma mask cost a YOUNG net
+// ~80 Elo per 100k games against dense updates (its signal is broad and weak
+// per weight), while on the mature net it turned a -10 online phase into +17.
+// Shrinkage keeps weak-but-real signal partially and suppresses noise.  Weight
+// decay is scaled by the same w.  Fewer than SPARSE_Z_MIN_N session updates -> 0.
+//
 // All set = all tests must pass.  Masked weights still update m, v and count
 // (so a lesson that keeps recurring passes later) but receive no step and no
 // weight decay.  Every section uses the same rule: FC0/FC1/FC2 weights, the
@@ -1751,10 +1762,12 @@ float nnue_sparse_snr_keep  = 0.0f;
 float nnue_sparse_agree     = 0.0f;
 int   nnue_sparse_agree_min = 0;
 float nnue_sparse_z         = 0.0f;
+float nnue_sparse_shrink    = 0.0f;
 
 bool nnue_sparse_active()
 {
-    return nnue_sparse_snr_keep > 0.0f || nnue_sparse_agree > 0.0f || nnue_sparse_z > 0.0f;
+    return nnue_sparse_snr_keep > 0.0f || nnue_sparse_agree > 0.0f || nnue_sparse_z > 0.0f
+        || nnue_sparse_shrink > 0.0f;
 }
 
 // Noise thresholds by update count: ztab[n] = the score that iid zero-mean
@@ -1877,6 +1890,17 @@ static inline void sparse_score_tel(int sec, float sc, uint32_t eff)
     int c = eff < 60 ? SPC_LO : (eff < (uint32_t)ZTAB_N ? SPC_MID : SPC_HI);
     sparse_cls_n[sec][c]++; sparse_cls_z3[sec][c] += z3;
 }
+static double sparse_wsum[SP_N] = {};          // shrink: summed step scale, per window
+// Step scale under --sparse-shrink (1 when it is off).
+static inline float sparse_shrink_w(float sc, uint32_t n)
+{
+    if (nnue_sparse_shrink <= 0.0f) return 1.0f;
+    if (n < SPARSE_Z_MIN_N) return 0.0f;
+    const float z = 3.0f * sc / sparse_zthr(sparse_ztab_3, n);
+    if (z <= nnue_sparse_shrink) return 0.0f;
+    const float r = nnue_sparse_shrink / z;
+    return 1.0f - r * r;
+}
 static inline bool sparse_z_ok(float sc, uint32_t eff)
 {
     return nnue_sparse_z <= 0.0f || (eff >= SPARSE_Z_MIN_N && sc >= sparse_zthr(sparse_ztab_k, eff));
@@ -1982,14 +2006,24 @@ static void sparse_dense_section(int sec, float *w, float *g, float *m, float *v
         cnt[i]++;
         sparse_touched[sec]++;
         if (score[k] < thr || !sparse_agree_ok(sec, i) || !sparse_z_ok(zs[k], zc[k])) continue;
-        // Written exactly as the dense path's statements (dw, then wd, then one
-        // subtraction) so --sparse-snr 1.0 reproduces it bit for bit.
-        float dw = lr * step[k];
-        if (decay) {
-            float wd = TDLEAF_WEIGHT_DECAY * lr * w[i];
-            w[i] -= dw + wd;
+        if (nnue_sparse_shrink > 0.0f) {
+            // Soft variant: the whole update (step + decay) scaled by sw.
+            const float sw = sparse_shrink_w(zs[k], zc[k]);
+            if (sw <= 0.0f) continue;
+            sparse_wsum[sec] += sw;
+            float upd = lr * step[k] + (decay ? TDLEAF_WEIGHT_DECAY * lr * w[i] : 0.0f);
+            w[i] -= sw * upd;
         } else {
-            w[i] -= dw;
+            sparse_wsum[sec] += 1.0;
+            // Written exactly as the dense path's statements (dw, then wd, then one
+            // subtraction) so --sparse-snr 1.0 reproduces it to the ulp.
+            float dw = lr * step[k];
+            if (decay) {
+                float wd = TDLEAF_WEIGHT_DECAY * lr * w[i];
+                w[i] -= dw + wd;
+            } else {
+                w[i] -= dw;
+            }
         }
         if (clamp127) {
             if (w[i] >  127.0f) w[i] =  127.0f;
@@ -2097,9 +2131,18 @@ static void nnue_apply_gradients_sparse(float lr_scale)
             sparse_touched[SP_FTW]++;
             if (fscore[k] < fthr || !sparse_agree_ok(SP_FTW, i) || !sparse_z_ok(fzs[k], fzc[k])) continue;
             float *fw = ft_weights_f32 + i;
-            float dw = p.ft_lr * fstep[k];
-            float wd = TDLEAF_WEIGHT_DECAY * p.ft_lr * (*fw);
-            *fw -= dw + wd;
+            if (nnue_sparse_shrink > 0.0f) {
+                const float sw = sparse_shrink_w(fzs[k], fzc[k]);
+                if (sw <= 0.0f) continue;
+                sparse_wsum[SP_FTW] += sw;
+                float upd = p.ft_lr * fstep[k] + TDLEAF_WEIGHT_DECAY * p.ft_lr * (*fw);
+                *fw -= sw * upd;
+            } else {
+                sparse_wsum[SP_FTW] += 1.0;
+                float dw = p.ft_lr * fstep[k];
+                float wd = TDLEAF_WEIGHT_DECAY * p.ft_lr * (*fw);
+                *fw -= dw + wd;
+            }
             sparse_kept[SP_FTW]++;
         }
         const float pthr = sparse_threshold(pscore, nnue_sparse_snr_keep);
@@ -2108,8 +2151,16 @@ static void nnue_apply_gradients_sparse(float lr_scale)
             psqt_weights_cnt[i]++;
             sparse_touched[SP_PSQT]++;
             if (pscore[k] < pthr || !sparse_agree_ok(SP_PSQT, i) || !sparse_z_ok(pzs[k], pzc[k])) continue;
-            float dw = p.psqt_lr * pstep[k];
-            psqt_weights_f32[i] -= dw;
+            if (nnue_sparse_shrink > 0.0f) {
+                const float sw = sparse_shrink_w(pzs[k], pzc[k]);
+                if (sw <= 0.0f) continue;
+                sparse_wsum[SP_PSQT] += sw;
+                psqt_weights_f32[i] -= sw * (p.psqt_lr * pstep[k]);
+            } else {
+                sparse_wsum[SP_PSQT] += 1.0;
+                float dw = p.psqt_lr * pstep[k];
+                psqt_weights_f32[i] -= dw;
+            }
             sparse_kept[SP_PSQT]++;
         }
         for (int fi : rows) {
@@ -2148,6 +2199,15 @@ static void nnue_apply_gradients_sparse(float lr_scale)
             fprintf(stderr, " %s %.1f", SPARSE_NAMES[s],
                     sparse_touched[s] ? 100.0 * (double)sparse_kept[s] / (double)sparse_touched[s] : 0.0);
         fprintf(stderr, "\n");
+        if (nnue_sparse_shrink > 0.0f) {
+            // Effective share of the dense step applied: sum of step scales /
+            // touched (a kept weight at scale 0.5 counts half).
+            fprintf(stderr, "sparse: shrink effective %% of touched (step %d):", sparse_apply_calls);
+            for (int s = 0; s < SP_N; s++)
+                fprintf(stderr, " %s %.1f", SPARSE_NAMES[s],
+                        sparse_touched[s] ? 100.0 * sparse_wsum[s] / (double)sparse_touched[s] : 0.0);
+            fprintf(stderr, "\n");
+        }
         // Score profile: this step's median / p90 of |m̂|/√v̂, and the window's
         // share beating noise at 2σ / 3σ for its update count (noise alone:
         // 4.55% / 0.27%).  Row sections split by update count at 3σ.
@@ -2178,6 +2238,7 @@ static void nnue_apply_gradients_sparse(float lr_scale)
         memset(sparse_touched, 0, sizeof(sparse_touched));
         memset(sparse_kept,    0, sizeof(sparse_kept));
         memset(sparse_z2, 0, sizeof(sparse_z2));
+        memset(sparse_wsum, 0, sizeof(sparse_wsum));
         memset(sparse_z3, 0, sizeof(sparse_z3));
         memset(sparse_cls_n, 0, sizeof(sparse_cls_n));
         memset(sparse_cls_z3, 0, sizeof(sparse_cls_z3));

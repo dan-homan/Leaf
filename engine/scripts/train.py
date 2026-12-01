@@ -1042,6 +1042,10 @@ def main():
     ap.add_argument("--sparse-agree", type=float, default=0.0, metavar="TAU",
                     help="Online phase only: the learner applies just the weights "
                          "whose per-game gradient signs agree (0 = off)")
+    ap.add_argument("--sparse-shrink", type=float, default=0.0, metavar="Z0",
+                    help="Learner: scale each online step by max(0, 1-(Z0/z)^2), z its "
+                         "Adam |m/sqrt(v)| in noise sigmas for its update count "
+                         "(soft variant of --sparse-z; 0 = off)")
     ap.add_argument("--sparse-z", type=float, default=0.0, metavar="K",
                     help="Learner: apply only weights whose Adam |m/sqrt(v)| beats "
                          "zero-mean noise at K sigma for their update count (0 = off)")
@@ -1619,6 +1623,7 @@ def main():
                "--sparse-agree-min", args.sparse_agree_min]
               if args.sparse_agree > 0 else []),
             *(["--sparse-z", args.sparse_z] if args.sparse_z > 0 else []),
+            *(["--sparse-shrink", args.sparse_shrink] if args.sparse_shrink > 0 else []),
             *(["--publish", str(work / f"{args.tag}-ladder.nnue"),
                "--publish-every", str(args.ladder), "--publish-stamped"]
               if args.ladder else []),
@@ -2237,6 +2242,7 @@ def main():
         "sparse_agree": args.sparse_agree,
         "sparse_agree_min": args.sparse_agree_min,
         "sparse_z": args.sparse_z,
+        "sparse_shrink": args.sparse_shrink,
         "seed": (args.seed if args.seed is not None
                  else zlib.crc32(args.tag.encode()) & 0x7FFFFFFF),
         "opt_reset": args.opt_reset,

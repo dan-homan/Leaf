@@ -169,6 +169,10 @@ def main():
     ap.add_argument("--sparse-agree", type=float, default=0.0, metavar="TAU",
                     help="Learner: apply only weights whose per-game gradient "
                          "signs agree, |pos-neg| >= TAU x denominator (0 = off)")
+    ap.add_argument("--sparse-shrink", type=float, default=0.0, metavar="Z0",
+                    help="Learner: scale each online step by max(0, 1-(Z0/z)^2), z its "
+                         "Adam |m/sqrt(v)| in noise sigmas for its update count "
+                         "(soft variant of --sparse-z; 0 = off)")
     ap.add_argument("--sparse-z", type=float, default=0.0, metavar="K",
                     help="Learner: apply only weights whose Adam |m/sqrt(v)| beats "
                          "zero-mean noise at K sigma for their update count (0 = off)")
@@ -236,6 +240,8 @@ def main():
             learner_cmd += ["--sparse-agree-min", str(args.sparse_agree_min)]
     if args.sparse_z > 0:
         learner_cmd += ["--sparse-z", str(args.sparse_z)]
+    if args.sparse_shrink > 0:
+        learner_cmd += ["--sparse-shrink", str(args.sparse_shrink)]
     if args.opt_reset:
         learner_cmd += ["--opt-reset"]
     if args.grad_norm:

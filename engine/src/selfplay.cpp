@@ -1002,6 +1002,8 @@ int learner_main(int argc, char *argv[])
             nnue_sparse_agree_min = atoi(argv[++ai]);
         else if (!strcmp(argv[ai], "--sparse-z") && ai + 1 < argc)
             nnue_sparse_z = (float)atof(argv[++ai]);
+        else if (!strcmp(argv[ai], "--sparse-shrink") && ai + 1 < argc)
+            nnue_sparse_shrink = (float)atof(argv[++ai]);
     }
 
     if (!cfg.dir) { fprintf(stderr, "learner: --learn-stream <dir> is required\n"); return 1; }
@@ -1019,9 +1021,10 @@ int learner_main(int argc, char *argv[])
     // agreement threshold in (0,1].  0 = off.
     if (nnue_sparse_snr_keep < 0.0f || nnue_sparse_snr_keep > 1.0f ||
         nnue_sparse_agree < 0.0f || nnue_sparse_agree > 1.0f || nnue_sparse_agree_min < 0 ||
-        nnue_sparse_z < 0.0f || nnue_sparse_z > 6.0f) {
+        nnue_sparse_z < 0.0f || nnue_sparse_z > 6.0f ||
+        nnue_sparse_shrink < 0.0f || nnue_sparse_shrink > 6.0f) {
         fprintf(stderr, "learner: --sparse-snr / --sparse-agree expect 0..1, "
-                        "--sparse-agree-min >= 0, --sparse-z 0..6\n");
+                        "--sparse-agree-min >= 0, --sparse-z / --sparse-shrink 0..6\n");
         return 1;
     }
     if (nnue_sparse_snr_keep > 0.0f)
@@ -1030,6 +1033,10 @@ int learner_main(int argc, char *argv[])
     if (nnue_sparse_z > 0.0f)
         fprintf(stderr, "learner: sparse variant 1z -- apply where |m/sqrt(v)| beats zero-mean "
                         "noise at %.3g sigma for the weight's update count\n", (double)nnue_sparse_z);
+    if (nnue_sparse_shrink > 0.0f)
+        fprintf(stderr, "learner: sparse shrink -- scale each step by max(0, 1-(%.3g/z)^2), "
+                        "z = session score in noise sigmas for the weight's update count\n",
+                (double)nnue_sparse_shrink);
     if (nnue_sparse_agree > 0.0f) {
         if (nnue_sparse_agree_min > 0)
             fprintf(stderr, "learner: sparse variant 2 -- apply where per-game gradient signs "
