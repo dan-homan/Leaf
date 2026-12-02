@@ -1930,10 +1930,105 @@ static inline void sparse_count(SparseSigns &s, const float *g, size_t n, size_t
         if (g[i] != 0.0f) { s.touch[off + i]++; s.net[off + i] += (g[i] > 0.0f) ? 1 : -1; }
 }
 
+// ===========================================================================
+// Gradient noise scale (learner --noise-scale; telemetry only, 2026-12-01).
+//
+// B_noise = tr(Σ) / |G|²  (McCandlish et al. 2018), G the expected per-GAME
+// gradient and Σ its covariance across games.  It links the right step size to
+// the gradient's signal-to-noise: SGD's optimum is ~ e_max / (1 + B_noise/B),
+// B the batch (50 games).  The online-rate probes put the best --lr-scale at
+// ~5 on a fresh net and ~0.02 on m260929 at 9M games; the question this
+// answers is whether B_noise/B moves by the same ~200x.
+//
+// Each game accumulates into the per-game scratch buffer, so its gradient G_i
+// is seen alone; per section we keep Σ_i |G_i|² over the batch, and at batch end
+// (before clipping) the batch sum S.  With a = mean |G_i|², b = |S/B|²:
+//     E a = |G|² + tr(Σ),   E b = |G|² + tr(Σ)/B
+//     tr(Σ) ≈ (a - b) B/(B-1),   |G|² ≈ (B b - a)/(B-1)
+// Both are summed over a window of NOISE_REPORT_EVERY batches and B_noise is the
+// ratio of the sums (far less noisy than averaging per-batch ratios).  Raw
+// gradient space, per section (the ratio is scale-free within a section).
+// Per-game buffering changes the floating-point order of the batch sum, so a
+// run with this on is not bit-comparable to one without; measure at --lr-scale 0
+// to keep the net fixed.
+// ===========================================================================
+bool nnue_noise_scale = false;
+static const int NOISE_REPORT_EVERY = 20;
+static double noise_game_sq[SP_N] = {};          // Σ_i |G_i|² this batch
+static int    noise_games = 0;                   // games in this batch
+static double noise_trS[SP_N] = {}, noise_G2[SP_N] = {};   // window sums
+static double noise_cum_trS[SP_N] = {}, noise_cum_G2[SP_N] = {};   // whole session
+static double noise_Bsum = 0, noise_cum_Bsum = 0;   // Σ batch sizes (window, session)
+static int    noise_batches = 0, noise_reports = 0;
+
+// Per-section squared norm of a gradient buffer.  Worker buffers list their
+// dirty FT rows; the global batch buffer is scanned by its ft_dirty flags.
+static void gradbuf_sec_sumsq(const NNUEGradBuf *g, double out[SP_N])
+{
+    auto sq = [](const float *a, size_t n) { double t = 0; for (size_t i = 0; i < n; i++) t += (double)a[i] * a[i]; return t; };
+    out[SP_FC0W] = sq(&g->grad_l0_w[0][0], sparse_sec_size(SP_FC0W));
+    out[SP_FC0B] = sq(&g->grad_l0_b[0][0], sparse_sec_size(SP_FC0B));
+    out[SP_FC1W] = sq(&g->grad_l1_w[0][0], sparse_sec_size(SP_FC1W));
+    out[SP_FC1B] = sq(&g->grad_l1_b[0][0], sparse_sec_size(SP_FC1B));
+    out[SP_FC2W] = sq(&g->grad_l2_w[0][0], sparse_sec_size(SP_FC2W));
+    out[SP_FC2B] = sq(&g->grad_l2_b[0],    sparse_sec_size(SP_FC2B));
+    out[SP_FTB]  = sq(g->grad_ft_bias, NNUE_HALF_DIMS);
+    out[SP_FTW] = out[SP_PSQT] = 0;
+    auto row = [&](int fi) {
+        out[SP_FTW]  += sq(g->grad_ft_w   + (size_t)fi * NNUE_HALF_DIMS, NNUE_HALF_DIMS);
+        out[SP_PSQT] += sq(g->grad_psqt_w + (size_t)fi * NNUE_PSQT_BKTS, NNUE_PSQT_BKTS);
+    };
+    if (g->dirty_list) { for (int k = 0; k < g->dirty_n; k++) row(g->dirty_list[k]); }
+    else if (g->ft_dirty) { for (int fi = 0; fi < NNUE_FT_INPUTS; fi++) if (g->ft_dirty[fi]) row(fi); }
+}
+
+void nnue_noise_batch_end()
+{
+    if (!nnue_noise_scale || noise_games < 2) { noise_games = 0; memset(noise_game_sq, 0, sizeof(noise_game_sq)); return; }
+    double S2[SP_N];
+    gradbuf_sec_sumsq(&g_grad, S2);
+    const double B = noise_games;
+    for (int s = 0; s < SP_N; s++) {
+        double a = noise_game_sq[s] / B, b = S2[s] / (B * B);
+        const double t = (a - b) * B / (B - 1.0), g = (B * b - a) / (B - 1.0);
+        noise_trS[s] += t; noise_G2[s] += g;
+        noise_cum_trS[s] += t; noise_cum_G2[s] += g;
+    }
+    noise_Bsum += B; noise_cum_Bsum += B;
+    noise_games = 0; memset(noise_game_sq, 0, sizeof(noise_game_sq));
+    if (++noise_batches % NOISE_REPORT_EVERY) return;
+    // B_noise per section, as a multiple of the window's mean batch size; "neg"
+    // = the |G|² estimate is <= 0 (noise swamps the signal: B_noise unbounded).
+    // The window value is noisy on a mature net; "cum" is the whole session's,
+    // the number to compare across nets.
+    const double Bw = noise_Bsum / NOISE_REPORT_EVERY;
+    const double Bc = noise_cum_Bsum / noise_batches;
+    fprintf(stderr, "noise: B_noise/B over %d steps (to %d), mean B=%.1f:", NOISE_REPORT_EVERY,
+            noise_batches, Bw);
+    for (int s = 0; s < SP_N; s++) {
+        if (noise_G2[s] > 0) fprintf(stderr, " %s %.3g", SPARSE_NAMES[s], noise_trS[s] / noise_G2[s] / Bw);
+        else                 fprintf(stderr, " %s neg", SPARSE_NAMES[s]);
+    }
+    fprintf(stderr, "\nnoise: cum B_noise/B (%d steps):", noise_batches);
+    for (int s = 0; s < SP_N; s++) {
+        if (noise_cum_G2[s] > 0) fprintf(stderr, " %s %.3g", SPARSE_NAMES[s], noise_cum_trS[s] / noise_cum_G2[s] / Bc);
+        else                     fprintf(stderr, " %s neg", SPARSE_NAMES[s]);
+    }
+    fprintf(stderr, "\nnoise: |G|^2 / tr(Sigma) per game:");
+    for (int s = 0; s < SP_N; s++)
+        fprintf(stderr, " %s %.3g/%.3g", SPARSE_NAMES[s], noise_G2[s] / NOISE_REPORT_EVERY,
+                noise_trS[s] / NOISE_REPORT_EVERY);
+    fprintf(stderr, "\n");
+    memset(noise_trS, 0, sizeof(noise_trS)); memset(noise_G2, 0, sizeof(noise_G2));
+    noise_Bsum = 0;
+    noise_reports++;
+}
+
 NNUEGradBuf *nnue_sparse_game_buf()
 {
-    if (nnue_sparse_agree <= 0.0f) return nullptr;
-    if (!sparse_game_buf) { sparse_game_buf = nnue_gradbuf_alloc(); sparse_alloc_signs(); }
+    if (nnue_sparse_agree <= 0.0f && !nnue_noise_scale) return nullptr;
+    if (!sparse_game_buf) sparse_game_buf = nnue_gradbuf_alloc();
+    if (nnue_sparse_agree > 0.0f) sparse_alloc_signs();
     return sparse_game_buf;
 }
 
@@ -1941,6 +2036,13 @@ void nnue_sparse_game_end()
 {
     NNUEGradBuf *w = sparse_game_buf;
     if (!w) return;
+    if (nnue_noise_scale) {
+        double sq[SP_N];
+        gradbuf_sec_sumsq(w, sq);
+        for (int s = 0; s < SP_N; s++) noise_game_sq[s] += sq[s];
+        noise_games++;
+    }
+    if (nnue_sparse_agree > 0.0f) {
     sparse_count(sparse_sg[SP_FC0W], &w->grad_l0_w[0][0], sparse_sg[SP_FC0W].n);
     sparse_count(sparse_sg[SP_FC0B], &w->grad_l0_b[0][0], sparse_sg[SP_FC0B].n);
     sparse_count(sparse_sg[SP_FC1W], &w->grad_l1_w[0][0], sparse_sg[SP_FC1W].n);
@@ -1952,6 +2054,7 @@ void nnue_sparse_game_end()
         size_t fi = (size_t)w->dirty_list[k];
         sparse_count(sparse_sg[SP_FTW],  w->grad_ft_w   + fi * NNUE_HALF_DIMS, NNUE_HALF_DIMS, fi * NNUE_HALF_DIMS);
         sparse_count(sparse_sg[SP_PSQT], w->grad_psqt_w + fi * NNUE_PSQT_BKTS, NNUE_PSQT_BKTS, fi * NNUE_PSQT_BKTS);
+    }
     }
     nnue_gradbuf_merge_dense(w);
     nnue_gradbuf_merge_ft_rows(w, 0, NNUE_FT_INPUTS);   // zeroes w's rows + flags

@@ -420,6 +420,24 @@ extern bool tdleaf_capture_root;
 // either way — it converges on generating from a net that stops drifting.
 extern float tdleaf_lr_scale;
 
+// Outcome R² telemetry and the reduce-on-plateau online rate schedule (learner;
+// tdleaf.cpp "Reduce-on-plateau").  r2: log, per window of `window` games, the
+// share of outcome variance the training records' leaf statics explain (best of
+// a small K grid).  sched: also cut tdleaf_lr_scale by `factor` (not below
+// `floor`) when R² has stopped improving significantly over this session.
+struct TDLrSched {
+    bool  r2          = false;
+    bool  sched       = false;
+    int   window      = 10000;   // games per R² window
+    int   min_windows = 30;      // session windows before the first decision
+    int   every       = 10;      // windows between decisions
+    float t_min       = 2.0f;    // cut unless the R² slope is >= t_min sigma above 0
+    float factor      = 0.5f;
+    float floor       = 0.005f;
+    const char *out   = nullptr; // JSON state/history file, rewritten every window
+};
+extern TDLrSched tdleaf_lrsched;
+
 // Report the PV-walk and score-consistency counters accumulated by
 // tdleaf_record_ply (to stderr).  Diagnostic only — nothing reads these back.
 // `tag` is an optional label for distinguishing concurrent processes.

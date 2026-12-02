@@ -169,6 +169,9 @@ def main():
     ap.add_argument("--sparse-agree", type=float, default=0.0, metavar="TAU",
                     help="Learner: apply only weights whose per-game gradient "
                          "signs agree, |pos-neg| >= TAU x denominator (0 = off)")
+    ap.add_argument("--noise-scale", action="store_true",
+                    help="Learner: log the gradient noise scale B_noise/B per "
+                         "section every 20 steps (telemetry; per-game buffering)")
     ap.add_argument("--sparse-shrink", type=float, default=0.0, metavar="Z0",
                     help="Learner: scale each online step by max(0, 1-(Z0/z)^2), z its "
                          "Adam |m/sqrt(v)| in noise sigmas for its update count "
@@ -179,6 +182,21 @@ def main():
     ap.add_argument("--sparse-agree-min", type=int, default=0, metavar="N",
                     help="--sparse-agree denominator: 0 = games in the batch "
                          "(strict AND-mask), N = max(games touching, N)")
+    ap.add_argument("--outcome-r2", action="store_true",
+                    help="Learner: log the leaf statics' outcome R2 per window "
+                         "(telemetry; implied by --lr-sched)")
+    ap.add_argument("--lr-sched", action="store_true",
+                    help="Learner: reduce-on-plateau online rate schedule -- cut "
+                         "--lr-scale when the outcome R2 stops improving "
+                         "(TRAINING.md 'Online rate schedule')")
+    ap.add_argument("--lr-sched-window", type=int, default=None, metavar="GAMES")
+    ap.add_argument("--lr-sched-min-windows", type=int, default=None, metavar="N")
+    ap.add_argument("--lr-sched-every", type=int, default=None, metavar="N")
+    ap.add_argument("--lr-sched-t", type=float, default=None, metavar="T")
+    ap.add_argument("--lr-sched-factor", type=float, default=None, metavar="F")
+    ap.add_argument("--lr-sched-floor", type=float, default=None, metavar="LR")
+    ap.add_argument("--lr-sched-out", default=None, metavar="FILE",
+                    help="Learner writes its schedule state/history JSON here")
     ap.add_argument("--lr-scale", type=float, default=1.0,
                     help="Uniform multiplier on every online Adam/RMSProp step "
                          "(default 1.0 = unchanged), mirroring --bt-lr offline. "
@@ -242,6 +260,16 @@ def main():
         learner_cmd += ["--sparse-z", str(args.sparse_z)]
     if args.sparse_shrink > 0:
         learner_cmd += ["--sparse-shrink", str(args.sparse_shrink)]
+    if args.noise_scale:
+        learner_cmd += ["--noise-scale"]
+    if args.outcome_r2:
+        learner_cmd += ["--outcome-r2"]
+    if args.lr_sched:
+        learner_cmd += ["--lr-sched"]
+    for opt in ("window", "min_windows", "every", "t", "factor", "floor", "out"):
+        v = getattr(args, "lr_sched_" + opt)
+        if v is not None:
+            learner_cmd += ["--lr-sched-" + opt.replace("_", "-"), str(v)]
     if args.opt_reset:
         learner_cmd += ["--opt-reset"]
     if args.grad_norm:

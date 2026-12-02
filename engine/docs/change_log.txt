@@ -1,5 +1,20 @@
 Changes since 2017_12_24
 
+2026_12_02 -- (branch sparse-online-updates) online rate schedule: reduce on
+               plateau (learner --lr-sched, train.py --lr-sched), outcome-R2
+               telemetry (--outcome-r2), gradient noise-scale telemetry
+               (--noise-scale), and the learner --lr-scale ceiling 4 -> 16.
+
+               Probes: best online rate ~4-8 from the material init, ~0.015-0.05
+               at 9M games (m260929).  The learner tracks the leaf statics'
+               calibrated outcome R2 in 10k-game windows and halves the rate
+               when its slope over the leg is not significant (t < 2); history
+               is per leg, and train.py chains the end rate into the next leg
+               (sidecar lr_scale_end, walking past consolidations).  Off by
+               default; with only telemetry on, learning is bit-identical.
+               --noise-scale (per-game buffering) found B_noise/B flat after 1M
+               games, so it is not the calibration signal.
+
 2026_11_30 -- (branch sparse-online-updates) learner: --sparse-shrink Z0, soft
                shrinkage instead of a hard sparse cutoff.
 

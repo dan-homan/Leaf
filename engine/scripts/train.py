@@ -944,6 +944,30 @@ def prune_work_dir(work, tdir, epoch_bin_dir, tag, pick_ep, keep_epoch_states):
             pass
 
 
+def inherited_lr_scale(tag):
+    """The online rate a --lr-sched leg should start at: the rate the nearest
+    ancestor that GENERATED games ended at (its lr_scale_end, or its fixed
+    lr_scale if it ran unscheduled), walking past consolidation and skip-online
+    steps.  None if nothing on the chain records one."""
+    seen = set()
+    while tag and tag not in seen:
+        seen.add(tag)
+        sc = LEARN_DIR / f"{tag}_final.json"
+        if not sc.is_file():
+            return None
+        with open(sc) as f:
+            j = json.load(f)
+        if j.get("gen_mode") in ("consolidation", "skip-online"):
+            tag = j.get("parent_tag")
+            continue
+        if j.get("lr_scale_end") is not None:
+            return float(j["lr_scale_end"]), f"{tag} lr_scale_end"
+        if j.get("lr_scale") is not None:
+            return float(j["lr_scale"]), f"{tag} lr_scale"
+        return None
+    return None
+
+
 def main():
     ap = argparse.ArgumentParser(
         description="One hybrid-loop iteration: generate -> consolidate -> gauntlet.")
@@ -1052,7 +1076,28 @@ def main():
     ap.add_argument("--sparse-agree-min", type=int, default=0, metavar="N",
                     help="--sparse-agree denominator: 0 = games in the batch "
                          "(strict AND-mask), N = max(games touching, N)")
-    ap.add_argument("--lr-scale", type=float, default=1.0,
+    ap.add_argument("--lr-sched", action="store_true",
+                    help="Reduce-on-plateau online rate schedule (learner): the "
+                         "rate is cut by --lr-sched-factor when the leaf statics' "
+                         "outcome R2 stops improving over the leg.  The leg STARTS "
+                         "at the rate its parent ended at (walking past "
+                         "consolidations) unless --lr-scale is given; start a "
+                         "fresh chain with an explicit --lr-scale (~5 for a "
+                         "material init).  TRAINING.md 'Online rate schedule'")
+    ap.add_argument("--lr-sched-window", type=int, default=None, metavar="GAMES",
+                    help="R2 window, games (learner default 10000)")
+    ap.add_argument("--lr-sched-min-windows", type=int, default=None, metavar="N",
+                    help="Windows this session before the first decision (default 30)")
+    ap.add_argument("--lr-sched-every", type=int, default=None, metavar="N",
+                    help="Windows between decisions (default 10)")
+    ap.add_argument("--lr-sched-t", type=float, default=None, metavar="T",
+                    help="Keep the rate only if the R2 slope is >= T standard "
+                         "errors above zero (default 2.0)")
+    ap.add_argument("--lr-sched-factor", type=float, default=None, metavar="F",
+                    help="Rate multiplier per cut (default 0.5)")
+    ap.add_argument("--lr-sched-floor", type=float, default=None, metavar="LR",
+                    help="Lowest rate the schedule cuts to (default 0.005)")
+    ap.add_argument("--lr-scale", type=float, default=None,
                     help="Uniform multiplier on every online TDLeaf step during "
                          "generation (default 1.0 = unchanged).  The offline "
                          "phase is unaffected -- that is --bt-lr.  See "
@@ -1453,6 +1498,19 @@ def main():
         args.net = continue_json["net"] if continue_json else DEFAULT_NET
     if args.state is None and args.continue_tag:
         args.state = str(LEARN_DIR / f"{args.continue_tag}_final.tdleaf.bin")
+    # Online rate: explicit --lr-scale wins; under --lr-sched a chained leg
+    # resumes from where its parent's schedule left the rate; else 1.0.
+    lr_scale_source = "explicit" if args.lr_scale is not None else "default"
+    if args.lr_scale is None and args.lr_sched and args.continue_tag:
+        inh = inherited_lr_scale(args.continue_tag)
+        if inh is not None:
+            args.lr_scale, lr_scale_source = inh[0], f"inherited ({inh[1]})"
+    if args.lr_scale is None:
+        args.lr_scale = 1.0
+    if args.lr_sched:
+        log(f"online rate {args.lr_scale:g} ({lr_scale_source}), reduce-on-plateau schedule on")
+    lr_scale_end = lr_sched_cuts = lr_sched_r2 = None
+
     if args.gauntlet_anchors is None:
         args.gauntlet_anchors = (continue_json["gauntlet_anchors"]
                                   if continue_json else [])
@@ -1477,6 +1535,7 @@ def main():
     live_td = LEARN_DIR / f"{netbase}.tdleaf.bin"
 
     work = LEARN_DIR / f"{args.tag}_work"
+    lrsched_out = work / "lrsched.json"   # learner's schedule state (--lr-sched)
     if work.exists() and not args.force:
         die(f"{work} exists — use --force to reuse it")
     work.mkdir(exist_ok=True)
@@ -1618,6 +1677,11 @@ def main():
             "--tdleaf-out", f"{netbase}.tdleaf.bin",
             "--delete-consumed", "--refresh-scores",
             "--lr-scale", args.lr_scale,
+            *(["--lr-sched", "--lr-sched-out", str(lrsched_out)] if args.lr_sched else []),
+            *[x for opt in ("window", "min_windows", "every", "t", "factor", "floor")
+              if getattr(args, "lr_sched_" + opt) is not None
+              for x in ("--lr-sched-" + opt.replace("_", "-"),
+                        getattr(args, "lr_sched_" + opt))],
             *(["--sparse-snr", args.sparse_snr] if args.sparse_snr > 0 else []),
             *(["--sparse-agree", args.sparse_agree,
                "--sparse-agree-min", args.sparse_agree_min]
@@ -1634,6 +1698,21 @@ def main():
                "--psqt-noise-ref", psqt_ref] if args.psqt_noise > 0 else []),
             "--seed", seed],
            cwd=LEARN_DIR, env=env)
+
+        # The learner's rate schedule outcome (--lr-sched): the rate the leg
+        # ended at, the cuts it made and its R² windows -> sidecar.
+        if args.lr_sched:
+            if lrsched_out.is_file():
+                with open(lrsched_out) as f:
+                    ls = json.load(f)
+                lr_scale_end = ls.get("lr_scale_end")
+                lr_sched_cuts = ls.get("cuts")
+                lr_sched_r2 = [[w["games"], w["r2"], w["lr"]] for w in ls.get("windows", [])]
+                log(f"rate schedule: {args.lr_scale:g} -> {lr_scale_end:g} "
+                    f"({len(lr_sched_cuts or [])} cut(s), {len(lr_sched_r2)} R² windows)")
+            else:
+                log(f"WARNING: --lr-sched but no {lrsched_out.name}; "
+                    f"lr_scale_end left unset")
 
         # Phase 3: checkpoint post-generation state
         ckpt = LEARN_DIR / f"{netbase}.tdleaf.bin-{args.tag}-online"
@@ -2238,6 +2317,11 @@ def main():
         "psqt_noise": args.psqt_noise,
         "psqt_opponent": args.psqt_opponent if args.psqt_noise > 0 else None,
         "lr_scale": args.lr_scale,
+        "lr_scale_source": lr_scale_source,
+        "lr_sched": args.lr_sched,
+        "lr_scale_end": lr_scale_end,
+        "lr_sched_cuts": lr_sched_cuts,
+        "lr_sched_r2": lr_sched_r2,
         "sparse_snr": args.sparse_snr,
         "sparse_agree": args.sparse_agree,
         "sparse_agree_min": args.sparse_agree_min,

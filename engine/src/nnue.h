@@ -320,6 +320,11 @@ bool nnue_sparse_active();
 // sign and merges the game into the batch accumulator.
 NNUEGradBuf *nnue_sparse_game_buf();
 void nnue_sparse_game_end();
+// Gradient noise scale telemetry (learner --noise-scale): per-game buffering
+// plus B_noise = tr(Σ)/|G|² per section, reported every 20 steps.  Call
+// nnue_noise_batch_end() once per batch BEFORE gradient clipping.
+extern bool nnue_noise_scale;
+void nnue_noise_batch_end();
 
 // Parallel apply for the offline batch trainer: the FC-stack and FT/PSQT-row
 // Adam (the per-batch bottleneck) are split across nthreads via the

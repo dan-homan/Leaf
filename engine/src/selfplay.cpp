@@ -1004,13 +1004,33 @@ int learner_main(int argc, char *argv[])
             nnue_sparse_z = (float)atof(argv[++ai]);
         else if (!strcmp(argv[ai], "--sparse-shrink") && ai + 1 < argc)
             nnue_sparse_shrink = (float)atof(argv[++ai]);
+        else if (!strcmp(argv[ai], "--noise-scale")) nnue_noise_scale = true;
+        else if (!strcmp(argv[ai], "--outcome-r2"))  tdleaf_lrsched.r2 = true;
+        else if (!strcmp(argv[ai], "--lr-sched"))    tdleaf_lrsched.sched = true;
+        else if (!strcmp(argv[ai], "--lr-sched-window") && ai + 1 < argc)
+            tdleaf_lrsched.window = atoi(argv[++ai]);
+        else if (!strcmp(argv[ai], "--lr-sched-min-windows") && ai + 1 < argc)
+            tdleaf_lrsched.min_windows = atoi(argv[++ai]);
+        else if (!strcmp(argv[ai], "--lr-sched-every") && ai + 1 < argc)
+            tdleaf_lrsched.every = atoi(argv[++ai]);
+        else if (!strcmp(argv[ai], "--lr-sched-t") && ai + 1 < argc)
+            tdleaf_lrsched.t_min = (float)atof(argv[++ai]);
+        else if (!strcmp(argv[ai], "--lr-sched-factor") && ai + 1 < argc)
+            tdleaf_lrsched.factor = (float)atof(argv[++ai]);
+        else if (!strcmp(argv[ai], "--lr-sched-floor") && ai + 1 < argc)
+            tdleaf_lrsched.floor = (float)atof(argv[++ai]);
+        else if (!strcmp(argv[ai], "--lr-sched-out") && ai + 1 < argc)
+            tdleaf_lrsched.out = argv[++ai];
     }
 
     if (!cfg.dir) { fprintf(stderr, "learner: --learn-stream <dir> is required\n"); return 1; }
-    // Guard the sign and a sane ceiling: a negative scale would ascend the loss,
-    // and anything above ~4 blows past the step clip on every category.
-    if (!(tdleaf_lr_scale >= 0.0f) || tdleaf_lr_scale > 4.0f) {
-        fprintf(stderr, "learner: --lr-scale %g out of range (expected 0..4)\n",
+    // Guard the sign and a sane ceiling: a negative scale would ascend the loss.
+    // The ceiling was 4 ("blows past the step clip"); raised to 16 on
+    // 2026-12-01 because a FRESH net's online optimum lies above 4 (young-bed
+    // probes: rate 1 / 2 / 4 = 0 / +42 / +98 Elo per 100k games, gradient
+    // clip never firing) -- the step clip still bounds any single update.
+    if (!(tdleaf_lr_scale >= 0.0f) || tdleaf_lr_scale > 16.0f) {
+        fprintf(stderr, "learner: --lr-scale %g out of range (expected 0..16)\n",
                 (double)tdleaf_lr_scale);
         return 1;
     }
@@ -1033,6 +1053,25 @@ int learner_main(int argc, char *argv[])
     if (nnue_sparse_z > 0.0f)
         fprintf(stderr, "learner: sparse variant 1z -- apply where |m/sqrt(v)| beats zero-mean "
                         "noise at %.3g sigma for the weight's update count\n", (double)nnue_sparse_z);
+    {
+        const TDLrSched &c = tdleaf_lrsched;
+        if (c.window < 100 || c.min_windows < 3 || c.every < 1 ||
+            !(c.factor > 0.0f && c.factor < 1.0f) || c.floor < 0.0f) {
+            fprintf(stderr, "learner: bad --lr-sched-* settings (window >= 100, "
+                            "min-windows >= 3, every >= 1, 0 < factor < 1, floor >= 0)\n");
+            return 1;
+        }
+        if (c.sched)
+            fprintf(stderr, "learner: reduce-on-plateau rate schedule: %d-game windows, decide "
+                            "every %d after %d (cut x%.3g unless R2 slope t >= %.3g), floor %.4g\n",
+                    c.window, c.every, c.min_windows, (double)c.factor, (double)c.t_min,
+                    (double)c.floor);
+        else if (c.r2)
+            fprintf(stderr, "learner: outcome R2 telemetry, %d-game windows\n", c.window);
+    }
+    if (nnue_noise_scale)
+        fprintf(stderr, "learner: gradient noise scale telemetry on (per-game buffering; "
+                        "B_noise/B per section every 20 steps)\n");
     if (nnue_sparse_shrink > 0.0f)
         fprintf(stderr, "learner: sparse shrink -- scale each step by max(0, 1-(%.3g/z)^2), "
                         "z = session score in noise sigmas for the weight's update count\n",

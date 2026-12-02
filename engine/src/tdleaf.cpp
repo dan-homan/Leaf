@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <algorithm>
 #include <climits>
+#include <vector>
 #include <unistd.h>     // getpid — leaf-dump per-process file naming
 #include "chess.h"
 #include "nnue.h"
@@ -1224,6 +1225,125 @@ static int td_batch_pending = 0;  // games accumulated since last apply
 float tdleaf_lr_scale = 1.0f;
 
 // ---------------------------------------------------------------------------
+// Reduce-on-plateau (2026-12-02).  The best online rate falls ~200x over a
+// chain's life (fresh m260929-material net ~4-8, m260929 at 9M games
+// ~0.015-0.05; docs/Learning_Investigation.md), and neither the gradient noise
+// scale nor the headroom (search-vs-static R² gap) falls with it.  What does
+// flatten is learning PROGRESS: the leaf static's outcome R² rose ~0.01 per
+// 500k-game leg at 2-3M and ~0 after 6M.  So the schedule cuts the rate when
+// progress stops: every `every` windows, once `min_windows` have accumulated
+// this session, fit the slope of R² over the session's windows; if it is not
+// at least t_min standard errors above zero, multiply the rate by `factor`.
+// History is per session (per leg): a leg's offline phase or a consolidation
+// makes R² jump between sessions, which would mask a plateau.  After a cut the
+// history clears.  Window noise measured on m260929 dumps: R² sd ~0.0045 per
+// 10k games, so ~30-50 windows are needed to see a +0.0002/window slope.
+//
+// R² = 1 - MSE / Var(result), p = sigmoid(white-POV leaf static / K), over the
+// records the learner trains on (leaf_ok), at the best K of a small grid so the
+// eval-scale drift (FC2 doubled over m260929) does not move the number.
+// ---------------------------------------------------------------------------
+TDLrSched tdleaf_lrsched;
+static const float  LRS_K[] = { 125, 150, 175, 200, 225, 250, 300 };
+static const int    LRS_NK  = (int)(sizeof(LRS_K) / sizeof(LRS_K[0]));
+static double lrs_se[LRS_NK], lrs_n, lrs_sr, lrs_sr2;
+static long   lrs_games = 0, lrs_windows = 0, lrs_total_games = 0;
+static std::vector<double> lrs_hist;            // R² per window since the last cut
+static float  lrs_lr_start = -1.0f;
+struct LrsWin { long games; double r2; float k, lr; };
+static std::vector<LrsWin> lrs_log;              // every window this session
+struct LrsCut { long games; float from, to; double slope, t; };
+static std::vector<LrsCut> lrs_cuts;
+
+static void lrsched_write()
+{
+    if (!tdleaf_lrsched.out) return;
+    char tmp[1024];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", tdleaf_lrsched.out);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return;
+    fprintf(f, "{\n  \"lr_scale_start\": %.6g,\n  \"lr_scale_end\": %.6g,\n"
+               "  \"sched\": %s,\n  \"window_games\": %d,\n  \"windows\": [",
+            (double)lrs_lr_start, (double)tdleaf_lr_scale,
+            tdleaf_lrsched.sched ? "true" : "false", tdleaf_lrsched.window);
+    for (size_t i = 0; i < lrs_log.size(); i++)
+        fprintf(f, "%s\n    {\"games\": %ld, \"r2\": %.5f, \"k\": %.0f, \"lr\": %.6g}",
+                i ? "," : "", lrs_log[i].games, lrs_log[i].r2, (double)lrs_log[i].k,
+                (double)lrs_log[i].lr);
+    fprintf(f, "\n  ],\n  \"cuts\": [");
+    for (size_t i = 0; i < lrs_cuts.size(); i++)
+        fprintf(f, "%s\n    {\"games\": %ld, \"from\": %.6g, \"to\": %.6g, "
+                   "\"slope\": %.3g, \"t\": %.2f}",
+                i ? "," : "", lrs_cuts[i].games, (double)lrs_cuts[i].from,
+                (double)lrs_cuts[i].to, lrs_cuts[i].slope, lrs_cuts[i].t);
+    fprintf(f, "\n  ]\n}\n");
+    fclose(f);
+    rename(tmp, tdleaf_lrsched.out);
+}
+
+static void lrsched_window_end()
+{
+    const double var = lrs_sr2 / lrs_n - (lrs_sr / lrs_n) * (lrs_sr / lrs_n);
+    int best = 0;
+    for (int j = 1; j < LRS_NK; j++) if (lrs_se[j] < lrs_se[best]) best = j;
+    const double r2 = (var > 0) ? 1.0 - (lrs_se[best] / lrs_n) / var : 0.0;
+    lrs_windows++;
+    lrs_hist.push_back(r2);
+    lrs_log.push_back({ lrs_total_games, r2, LRS_K[best], tdleaf_lr_scale });
+    fprintf(stderr, "lrsched: window %ld (%ld games) R2 %.4f K* %.0f lr %.4g\n",
+            lrs_windows, lrs_total_games, r2, (double)LRS_K[best], (double)tdleaf_lr_scale);
+    memset(lrs_se, 0, sizeof(lrs_se)); lrs_n = lrs_sr = lrs_sr2 = 0; lrs_games = 0;
+
+    const int n = (int)lrs_hist.size();
+    const TDLrSched &c = tdleaf_lrsched;
+    if (c.sched && n >= c.min_windows && (n - c.min_windows) % c.every == 0) {
+        // OLS slope of R² against window index, with its standard error.
+        double mx = (n - 1) / 2.0, my = 0, sxx = 0, sxy = 0, ssr = 0;
+        for (int i = 0; i < n; i++) my += lrs_hist[i];
+        my /= n;
+        for (int i = 0; i < n; i++) { sxx += (i - mx) * (i - mx); sxy += (i - mx) * (lrs_hist[i] - my); }
+        const double slope = sxy / sxx;
+        for (int i = 0; i < n; i++) { double e = lrs_hist[i] - (my + slope * (i - mx)); ssr += e * e; }
+        const double se = sqrt(ssr / (n - 2) / sxx);
+        const double t = (se > 0) ? slope / se : 0.0;
+        if (t < c.t_min && tdleaf_lr_scale > c.floor) {
+            const float from = tdleaf_lr_scale;
+            tdleaf_lr_scale = std::max(c.floor, tdleaf_lr_scale * c.factor);
+            lrs_cuts.push_back({ lrs_total_games, from, tdleaf_lr_scale, slope, t });
+            fprintf(stderr, "lrsched: PLATEAU over %d windows (slope %+.2e/window, t %.2f < %.2f): "
+                            "lr %.4g -> %.4g\n", n, slope, t, (double)c.t_min,
+                    (double)from, (double)tdleaf_lr_scale);
+            lrs_hist.clear();
+        } else {
+            fprintf(stderr, "lrsched: progress over %d windows (slope %+.2e/window, t %.2f): "
+                            "keep lr %.4g\n", n, slope, t, (double)tdleaf_lr_scale);
+        }
+    }
+    lrsched_write();
+}
+
+// Accumulate one game's training records into the current window.
+static void lrsched_game(const TDGameRecord &rec, float result)
+{
+    if (!tdleaf_lrsched.r2 && !tdleaf_lrsched.sched) return;
+    if (lrs_lr_start < 0) lrs_lr_start = tdleaf_lr_scale;
+    const double r = result;
+    for (int t = 0; t < rec.n_plies; t++) {
+        const TDRecord &x = rec.plies[t];
+        if (!x.leaf_ok) continue;
+        double cp = x.wtm ? x.score_stm : -x.score_stm;
+        if (cp > 3000) cp = 3000; if (cp < -3000) cp = -3000;
+        for (int j = 0; j < LRS_NK; j++) {
+            double e = 1.0 / (1.0 + exp(-cp / LRS_K[j])) - r;
+            lrs_se[j] += e * e;
+        }
+        lrs_n++; lrs_sr += r; lrs_sr2 += r * r;
+    }
+    lrs_total_games++;
+    if (++lrs_games >= tdleaf_lrsched.window && lrs_n > 0) lrsched_window_end();
+}
+
+// ---------------------------------------------------------------------------
 // tdleaf_update_after_game — live pass: accumulate; apply every BATCH_SIZE games
 // ---------------------------------------------------------------------------
 void tdleaf_update_after_game(TDGameRecord &rec, float result, const char *save_path)
@@ -1238,6 +1358,9 @@ void tdleaf_update_after_game(TDGameRecord &rec, float result, const char *save_
     // that feed the TD update, so corpus and learning stay consistent.
     tdleaf_dump_game(rec, result);
 
+    // Outcome R² telemetry / reduce-on-plateau (off unless the learner asked).
+    lrsched_game(rec, result);
+
     // Frozen (TDLEAF_FREEZE=1): the dump above still runs, but no gradients
     // accumulate — so no batch ever applies, and tdleaf_flush_batch stays a
     // no-op.  The .tdleaf.bin is never touched.
@@ -1247,6 +1370,7 @@ void tdleaf_update_after_game(TDGameRecord &rec, float result, const char *save_
     td_batch_pending++;
 
     if (td_batch_pending >= TDLEAF_BATCH_SIZE) {
+        nnue_noise_batch_end();   // no-op unless --noise-scale; must see unclipped sums
         nnue_clip_gradients(TDLEAF_GRAD_CLIP_NORM);
         if (nnue_grad_normalize && td_grad_samples)
             nnue_scale_gradients(1.0f / (float)td_grad_samples);
@@ -1391,6 +1515,7 @@ void tdleaf_flush_batch(const char *save_path)
 {
     if (td_batch_pending <= 0) return;
 
+    nnue_noise_batch_end();
     nnue_clip_gradients(TDLEAF_GRAD_CLIP_NORM);
     if (nnue_grad_normalize && td_grad_samples)
         nnue_scale_gradients(1.0f / (float)td_grad_samples);

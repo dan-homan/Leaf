@@ -546,6 +546,41 @@ trajectory of the online phase (`<tag>_work/<tag>-ladder-<N>g.nnue`).
 
 ---
 
+### Online rate schedule — reduce on plateau (`--lr-sched`, branch `sparse-online-updates`)
+
+**Why.**  Online-rate probes on `m260929` (100k online-only games each, rated at
+depth 8 / 4000 games): from the material init the best `--lr-scale` is **4–8**
+(rate 1 / 2 / 4 / 8 / 16 = 0 / +42 / +98 / +87 / +35 Elo vs rate 1); from
+`9e6g-cons6` at 9M games it is **0.015–0.05** (+23.5 / +18.7 vs the start net,
+where rate 1 loses −13.5 / −5.7).  The best rate falls ~200× over a chain's
+life, and the single shared rate of 1.0 is wrong at both ends.  Neither the
+gradient noise scale (`--noise-scale`; flat after 1M games) nor the headroom
+(search-vs-static outcome R² gap; flat ~0.05, then larger) falls with it.  What
+does flatten is learning **progress**: the leaf statics' calibrated outcome R²
+rose ~0.01 per 500k-game leg at 2–3M games and ~0 after 6M.
+
+**Rule** (learner, `tdleaf.cpp`): per window of `--lr-sched-window` games
+(10000), the outcome R² of the training records' leaf statics (best of K ∈
+125…300, so eval-scale drift does not move it).  Every `--lr-sched-every` (10)
+windows, once `--lr-sched-min-windows` (30) have accumulated this session, fit
+the R² slope over the session's windows; unless it is ≥ `--lr-sched-t` (2.0)
+standard errors above zero, multiply the rate by `--lr-sched-factor` (0.5), not
+below `--lr-sched-floor` (0.005), and clear the history.  History is per session
+(per leg): a leg's offline phase or a consolidation makes R² jump between
+sessions, which would mask a plateau — so at most ~one cut per 500k-game leg.
+Window noise measured on the dumps: R² sd ≈ 0.0045 per 10k games; a
++0.0002/window slope (3M games) needs ~30–50 windows to see.
+
+**Chaining** (`train.py --lr-sched`): a leg starts at the rate its parent ended
+at (`lr_scale_end`), walking past consolidation and skip-online steps, unless
+`--lr-scale` is given — start a fresh chain explicitly (`--lr-scale 5` for a
+material init).  The sidecar records `lr_scale` (start), `lr_scale_source`,
+`lr_scale_end`, `lr_sched_cuts` and `lr_sched_r2` ([games, R², rate] per window);
+the learner's state is `<tag>_work/lrsched.json`.  `--outcome-r2` logs the R²
+windows without scheduling.  The learner's `--lr-scale` ceiling is 16 (was 4).
+
+---
+
 ### LR Warmup
 
 A linear warmup ramps the learning rate from 0 to its full value over the first
