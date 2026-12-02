@@ -193,6 +193,7 @@ def main():
     ap.add_argument("--lr-sched-min-windows", type=int, default=None, metavar="N")
     ap.add_argument("--lr-sched-every", type=int, default=None, metavar="N")
     ap.add_argument("--lr-sched-t", type=float, default=None, metavar="T")
+    ap.add_argument("--lr-sched-delta", type=float, default=None, metavar="R2")
     ap.add_argument("--lr-sched-factor", type=float, default=None, metavar="F")
     ap.add_argument("--lr-sched-floor", type=float, default=None, metavar="LR")
     ap.add_argument("--lr-sched-out", default=None, metavar="FILE",
@@ -266,7 +267,7 @@ def main():
         learner_cmd += ["--outcome-r2"]
     if args.lr_sched:
         learner_cmd += ["--lr-sched"]
-    for opt in ("window", "min_windows", "every", "t", "factor", "floor", "out"):
+    for opt in ("window", "min_windows", "every", "t", "delta", "factor", "floor", "out"):
         v = getattr(args, "lr_sched_" + opt)
         if v is not None:
             learner_cmd += ["--lr-sched-" + opt.replace("_", "-"), str(v)]

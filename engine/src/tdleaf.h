@@ -431,7 +431,9 @@ struct TDLrSched {
     int   window      = 10000;   // games per R² window
     int   min_windows = 30;      // session windows before the first decision
     int   every       = 10;      // windows between decisions
-    float t_min       = 2.0f;    // cut unless the R² slope is >= t_min sigma above 0
+    float t_min       = 2.0f;    // confidence multiplier on the slope's standard error
+    float delta       = 0.0002f; // minimal useful R² progress per 10k games: cut only
+                                 // when slope + t_min*SE < delta (evidence of a plateau)
     float factor      = 0.5f;
     float floor       = 0.005f;
     const char *out   = nullptr; // JSON state/history file, rewritten every window

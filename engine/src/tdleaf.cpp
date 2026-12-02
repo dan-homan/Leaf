@@ -1232,8 +1232,15 @@ float tdleaf_lr_scale = 1.0f;
 // flatten is learning PROGRESS: the leaf static's outcome R² rose ~0.01 per
 // 500k-game leg at 2-3M and ~0 after 6M.  So the schedule cuts the rate when
 // progress stops: every `every` windows, once `min_windows` have accumulated
-// this session, fit the slope of R² over the session's windows; if it is not
-// at least t_min standard errors above zero, multiply the rate by `factor`.
+// this session, fit the slope of R² over the session's windows, and multiply
+// the rate by `factor` when there is EVIDENCE of a plateau -- even the
+// optimistic end of the slope, slope + t_min*SE, is below `delta` (minimal
+// useful progress, per 10k games; 0.0002 = m260929's rate at 3M games).  A
+// significantly negative slope satisfies this too.  (The first version cut
+// UNLESS progress was proven, t >= t_min: on a fresh net, whose self-play R²
+// oscillates as its play changes, that cut 5 -> 2.5 at 50k games with the
+// slope still +0.001/window -- ~+0.04 per 100k -- against probes that put the
+// best first-100k rate at 4-8.  Noise must delay a cut, not cause one.)
 // History is per session (per leg): a leg's offline phase or a consolidation
 // makes R² jump between sessions, which would mask a plateau.  After a cut the
 // history clears.  Window noise measured on m260929 dumps: R² sd ~0.0045 per
@@ -1306,21 +1313,25 @@ static void lrsched_window_end()
         for (int i = 0; i < n; i++) { double e = lrs_hist[i] - (my + slope * (i - mx)); ssr += e * e; }
         const double se = sqrt(ssr / (n - 2) / sxx);
         const double t = (se > 0) ? slope / se : 0.0;
-        if (t < c.t_min && tdleaf_lr_scale <= c.floor) {
-            fprintf(stderr, "lrsched: plateau over %d windows (slope %+.2e/window, t %.2f < %.2f) "
-                            "but lr %.4g is at the floor: keep\n", n, slope, t, (double)c.t_min,
+        const double upper = slope + c.t_min * se;                       // optimistic slope
+        const double dw = (double)c.delta * c.window / 10000.0;          // delta per window
+        const bool plateau = upper < dw;
+        if (plateau && tdleaf_lr_scale <= c.floor) {
+            fprintf(stderr, "lrsched: plateau over %d windows (slope %+.2e/window, upper %+.2e < "
+                            "delta %.2e) but lr %.4g is at the floor: keep\n", n, slope, upper, dw,
                     (double)tdleaf_lr_scale);
-        } else if (t < c.t_min) {
+        } else if (plateau) {
             const float from = tdleaf_lr_scale;
             tdleaf_lr_scale = std::max(c.floor, tdleaf_lr_scale * c.factor);
             lrs_cuts.push_back({ lrs_total_games, from, tdleaf_lr_scale, slope, t });
-            fprintf(stderr, "lrsched: PLATEAU over %d windows (slope %+.2e/window, t %.2f < %.2f): "
-                            "lr %.4g -> %.4g\n", n, slope, t, (double)c.t_min,
+            fprintf(stderr, "lrsched: PLATEAU over %d windows (slope %+.2e/window, upper %+.2e < "
+                            "delta %.2e): lr %.4g -> %.4g\n", n, slope, upper, dw,
                     (double)from, (double)tdleaf_lr_scale);
             lrs_hist.clear();
         } else {
-            fprintf(stderr, "lrsched: progress over %d windows (slope %+.2e/window, t %.2f): "
-                            "keep lr %.4g\n", n, slope, t, (double)tdleaf_lr_scale);
+            fprintf(stderr, "lrsched: no plateau over %d windows (slope %+.2e/window, t %.2f, "
+                            "upper %+.2e >= delta %.2e): keep lr %.4g\n", n, slope, t, upper, dw,
+                    (double)tdleaf_lr_scale);
         }
     }
     lrsched_write();

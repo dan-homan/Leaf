@@ -1015,6 +1015,8 @@ int learner_main(int argc, char *argv[])
             tdleaf_lrsched.every = atoi(argv[++ai]);
         else if (!strcmp(argv[ai], "--lr-sched-t") && ai + 1 < argc)
             tdleaf_lrsched.t_min = (float)atof(argv[++ai]);
+        else if (!strcmp(argv[ai], "--lr-sched-delta") && ai + 1 < argc)
+            tdleaf_lrsched.delta = (float)atof(argv[++ai]);
         else if (!strcmp(argv[ai], "--lr-sched-factor") && ai + 1 < argc)
             tdleaf_lrsched.factor = (float)atof(argv[++ai]);
         else if (!strcmp(argv[ai], "--lr-sched-floor") && ai + 1 < argc)
@@ -1063,9 +1065,10 @@ int learner_main(int argc, char *argv[])
         }
         if (c.sched)
             fprintf(stderr, "learner: reduce-on-plateau rate schedule: %d-game windows, decide "
-                            "every %d after %d (cut x%.3g unless R2 slope t >= %.3g), floor %.4g\n",
+                            "every %d after %d (cut x%.3g when R2 slope + %.3g SE < %.2g per 10k "
+                            "games), floor %.4g\n",
                     c.window, c.every, c.min_windows, (double)c.factor, (double)c.t_min,
-                    (double)c.floor);
+                    (double)c.delta, (double)c.floor);
         else if (c.r2)
             fprintf(stderr, "learner: outcome R2 telemetry, %d-game windows\n", c.window);
     }

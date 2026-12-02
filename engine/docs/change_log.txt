@@ -1,5 +1,13 @@
 Changes since 2017_12_24
 
+2026_12_02b -- (branch sparse-online-updates) lrsched: cut on EVIDENCE of a
+               plateau (slope + t*SE < delta, new --lr-sched-delta, default
+               0.0002 R2 per 10k games) instead of on absence of proven progress.
+               The old rule cut a fresh net 5 -> 2.5 at 50k games (m261202-1e5g,
+               stopped) while R2 was still rising +0.001 per 2.5k-game window
+               (t 1.58).  On the m260929 dumps the new rule keeps 3e6g (t 3.5-4.2)
+               and cuts 6e6g after 40 windows.
+
 2026_12_02 -- (branch sparse-online-updates) online rate schedule: reduce on
                plateau (learner --lr-sched, train.py --lr-sched), outcome-R2
                telemetry (--outcome-r2), gradient noise-scale telemetry

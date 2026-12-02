@@ -1091,8 +1091,12 @@ def main():
     ap.add_argument("--lr-sched-every", type=int, default=None, metavar="N",
                     help="Windows between decisions (default 10)")
     ap.add_argument("--lr-sched-t", type=float, default=None, metavar="T",
-                    help="Keep the rate only if the R2 slope is >= T standard "
-                         "errors above zero (default 2.0)")
+                    help="Confidence multiplier on the R2 slope's standard error "
+                         "(default 2.0)")
+    ap.add_argument("--lr-sched-delta", type=float, default=None, metavar="R2",
+                    help="Minimal useful R2 progress per 10k games: cut only when "
+                         "slope + T*SE is below it, i.e. on evidence of a plateau "
+                         "(default 0.0002, m260929's rate at 3M games)")
     ap.add_argument("--lr-sched-factor", type=float, default=None, metavar="F",
                     help="Rate multiplier per cut (default 0.5)")
     ap.add_argument("--lr-sched-floor", type=float, default=None, metavar="LR",
@@ -1678,7 +1682,7 @@ def main():
             "--delete-consumed", "--refresh-scores",
             "--lr-scale", args.lr_scale,
             *(["--lr-sched", "--lr-sched-out", str(lrsched_out)] if args.lr_sched else []),
-            *[x for opt in ("window", "min_windows", "every", "t", "factor", "floor")
+            *[x for opt in ("window", "min_windows", "every", "t", "delta", "factor", "floor")
               if getattr(args, "lr_sched_" + opt) is not None
               for x in ("--lr-sched-" + opt.replace("_", "-"),
                         getattr(args, "lr_sched_" + opt))],

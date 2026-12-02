@@ -563,9 +563,19 @@ rose ~0.01 per 500k-game leg at 2–3M games and ~0 after 6M.
 (10000), the outcome R² of the training records' leaf statics (best of K ∈
 125…300, so eval-scale drift does not move it).  Every `--lr-sched-every` (10)
 windows, once `--lr-sched-min-windows` (30) have accumulated this session, fit
-the R² slope over the session's windows; unless it is ≥ `--lr-sched-t` (2.0)
-standard errors above zero, multiply the rate by `--lr-sched-factor` (0.5), not
-below `--lr-sched-floor` (0.005), and clear the history.  History is per session
+the R² slope over the session's windows; when there is **evidence of a
+plateau** — slope + `--lr-sched-t` (2.0) × SE below `--lr-sched-delta` (0.0002
+R² per 10k games, m260929's progress rate at 3M games) — multiply the rate by
+`--lr-sched-factor` (0.5), not below `--lr-sched-floor` (0.005), and clear the
+history.  A significantly negative slope qualifies too.  The first version cut
+*unless progress was proven* (t ≥ 2); on a fresh net, whose self-play R²
+oscillates as its play changes, it cut 5 → 2.5 at 50k games with the slope
+still +0.001 per 2.5k-game window (t 1.58), against probes that put the best
+first-100k rate at 4–8.  Noise must delay a cut, not cause one.  Checked on the
+dumps: m260929-3e6g keeps at 30–49 windows (t 3.5–4.2); 6e6g keeps at 30 and
+cuts at 40 (upper bound 0.000195 < 0.0002).  For 100k-game legs use shorter
+windows, e.g. `--lr-sched-window 2500 --lr-sched-min-windows 20
+--lr-sched-every 4`.  History is per session
 (per leg): a leg's offline phase or a consolidation makes R² jump between
 sessions, which would mask a plateau — so at most ~one cut per 500k-game leg.
 Window noise measured on the dumps: R² sd ≈ 0.0045 per 10k games; a
