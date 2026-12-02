@@ -1306,7 +1306,11 @@ static void lrsched_window_end()
         for (int i = 0; i < n; i++) { double e = lrs_hist[i] - (my + slope * (i - mx)); ssr += e * e; }
         const double se = sqrt(ssr / (n - 2) / sxx);
         const double t = (se > 0) ? slope / se : 0.0;
-        if (t < c.t_min && tdleaf_lr_scale > c.floor) {
+        if (t < c.t_min && tdleaf_lr_scale <= c.floor) {
+            fprintf(stderr, "lrsched: plateau over %d windows (slope %+.2e/window, t %.2f < %.2f) "
+                            "but lr %.4g is at the floor: keep\n", n, slope, t, (double)c.t_min,
+                    (double)tdleaf_lr_scale);
+        } else if (t < c.t_min) {
             const float from = tdleaf_lr_scale;
             tdleaf_lr_scale = std::max(c.floor, tdleaf_lr_scale * c.factor);
             lrs_cuts.push_back({ lrs_total_games, from, tdleaf_lr_scale, slope, t });
